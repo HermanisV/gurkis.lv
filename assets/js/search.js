@@ -11,6 +11,336 @@
       .replace(/[\u0300-\u036f]/g, "");
   }
 
+  function tokenizeNormalized(normalizedStr) {
+    if (!normalizedStr) return [];
+    return normalizedStr.split(/[^a-z0-9]+/).filter(Boolean);
+  }
+
+  const LV_SUFFIXES = [
+    "ajiem",
+    "ajam",
+    "ajai",
+    "ajas",
+    "ajos",
+    "ajie",
+    "iem",
+    "ais",
+    "aja",
+    "aju",
+    "am",
+    "as",
+    "ai",
+    "im",
+    "is",
+    "us",
+    "um",
+    "os",
+    "em",
+    "es",
+    "ei",
+    "ie",
+    "a",
+    "e",
+    "i",
+    "s",
+    "u"
+  ];
+
+  // Culinary head stems that commonly form Latvian compound nouns (e.g., cūkgaļa, krēmzupa, krēmsiers, baltvīns)
+  const COMPOUND_HEAD_STEMS = [
+    "gal",
+    "zup",
+    "sier",
+    "mikl",
+    "merc",
+    "vin",
+    "pipar",
+    "milt",
+    "etik",
+    "ell",
+    "sul"
+  ];
+
+  // Carrier/derivative stems where a modifier noun (e.g., "vistas" in "vistas buljons") is not the main cooked ingredient
+  const DERIVATIVE_STEMS = ["buljon", "etik", "pulver", "esenc"];
+  const ACCOMPANIMENT_HEAD_STEMS = ["merc", "marinad", "glazur", "piedev"];
+
+  function stemLatvian(word) {
+    if (!word || word.length <= 3 || /^\d+$/.test(word)) {
+      if (word === "olu") return "ola";
+      return word;
+    }
+    if (/^ol(a|as|u|ai|am)$/.test(word)) {
+      return "ola";
+    }
+    let w = word;
+    // Align singular -ītis/-ītim diminutives with plural -īši/-īšu/-īšiem (e.g., šķiņķītis <-> šķiņķīši)
+    if (w.length >= 6 && /it(is|im)$/.test(w)) {
+      w = w.replace(/it(is|im)$/, "is$1");
+    }
+
+    for (let i = 0; i < LV_SUFFIXES.length; i++) {
+      const suf = LV_SUFFIXES[i];
+      if (w.length - suf.length >= 3 && w.endsWith(suf)) {
+        let stem = w.slice(0, -suf.length);
+        // Normalize Latvian labial + j genitive plural palatalization (e.g., zivju -> ziv, sinepju -> sinep)
+        if (stem.length >= 4 && /[bpvm]j$/.test(stem)) {
+          stem = stem.slice(0, -1);
+        }
+        return stem;
+      }
+    }
+    return w;
+  }
+
+  function tokenizeWithStems(str) {
+    const norm = normalizeText(str);
+    const tokens = tokenizeNormalized(norm);
+    return {
+      norm: norm,
+      tokens: tokens,
+      stems: tokens.map(stemLatvian)
+    };
+  }
+
+  function matchTermToTokens(qTerm, qStem, tokens, stems) {
+    let best = 0;
+    const allowCompound = COMPOUND_HEAD_STEMS.includes(qStem);
+    const queryIsNegated = qTerm.startsWith("bez");
+
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      const st = stems[i];
+      // Do not match negated words like "bezgaļas" when searching for "gaļa"
+      if (!queryIsNegated && tok.startsWith("bez") && tok.length > 4) {
+        continue;
+      }
+
+      let m = 0;
+      if (tok === qTerm) {
+        m = 1.0;
+      } else if (qTerm.length >= 2 && tok.startsWith(qTerm)) {
+        m = 0.93;
+      } else if (qTerm.length === 1 && tok.startsWith(qTerm)) {
+        m = 0.7;
+      } else if (qStem.length >= 3 && st === qStem) {
+        m = 0.9;
+      } else if (qStem.length >= 4 && st.startsWith(qStem)) {
+        m = 0.74;
+      } else if (
+        allowCompound &&
+        st.length >= qStem.length + 3 &&
+        st.endsWith(qStem)
+      ) {
+        m = 0.62;
+      }
+
+      if (m > best) {
+        best = m;
+        if (best === 1.0) break;
+      }
+    }
+    return best;
+  }
+
+  function parseIngredientMass(rawAmount) {
+    if (!rawAmount) return { grams: 0, isZero: false };
+    const str = rawAmount.toString().trim().replace(",", ".");
+    if (/^0(?:\.0+)?\s*(?:g|kg|ml|l|gab\.?|tk|ek)?$/i.test(normalizeText(str))) {
+      return { grams: 0, isZero: true };
+    }
+    const unitRegex = /(\d+(?:\.\d+)?)\s*(kg|g|l|ml)\b/gi;
+    let match;
+    let bestGrams = 0;
+    while ((match = unitRegex.exec(str)) !== null) {
+      const val = parseFloat(match[1]);
+      const unit = match[2].toLowerCase();
+      const g = unit === "kg" || unit === "l" ? val * 1000 : val;
+      if (g > bestGrams) bestGrams = g;
+    }
+    if (bestGrams > 0) {
+      return { grams: bestGrams, isZero: false };
+    }
+    const numMatch = str.match(/(\d+(?:\.\d+)?)/);
+    if (numMatch) {
+      const n = parseFloat(numMatch[1]);
+      return { grams: n > 0 ? n * 30 : 0, isZero: n === 0 };
+    }
+    return { grams: 10, isZero: false };
+  }
+
+  function parseIngredientEntry(rawEntry) {
+    const sepIdx = rawEntry.indexOf("::");
+    const rawAmount = sepIdx >= 0 ? rawEntry.slice(0, sepIdx) : "";
+    const rawItem = sepIdx >= 0 ? rawEntry.slice(sepIdx + 2) : rawEntry;
+    const mass = parseIngredientMass(rawAmount);
+
+    const parenMatches = [];
+    const mainRaw = rawItem.replace(/\(([^)]*)\)/g, (_, inner) => {
+      parenMatches.push(inner);
+      return " ";
+    });
+
+    const normFull = normalizeText(rawItem);
+    const isOptional = /\bpec izveles\b/.test(normFull);
+
+    const clauses = mainRaw
+      .split(/\bvai\b/i)
+      .map((c) => tokenizeWithStems(c))
+      .filter((c) => c.tokens.length > 0);
+
+    const parenData = tokenizeWithStems(parenMatches.join(" "));
+
+    return {
+      grams: mass.grams,
+      isZero: mass.isZero,
+      isOptional: isOptional,
+      clauses: clauses,
+      parenData: parenData
+    };
+  }
+
+  function isDerivativeClause(clause, qTerm, qStem) {
+    if (
+      clause.stems.some(
+        (st) =>
+          DERIVATIVE_STEMS.includes(st) &&
+          st !== qStem &&
+          !st.startsWith(qTerm)
+      )
+    ) {
+      return true;
+    }
+    // Treat "rīsu milti" / "kartupeļu ciete" / "kukurūzas ciete" as flour/starch derivatives when searching whole grain/produce
+    if (
+      (qStem === "ris" || qStem === "kartupel" || qStem === "kukuruz") &&
+      clause.stems.some((st) => st === "milt" || st === "ciet")
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function isCondimentSauceClause(clause, qStem) {
+    if (qStem !== "merc") return false;
+    return clause.stems.some((st) =>
+      ["soj", "vustersir", "worcestershir", "ziv", "tabasc", "auster"].includes(st)
+    );
+  }
+
+  function scoreCardForTerm(item, qTerm, qStem) {
+    const titleMatch = matchTermToTokens(qTerm, qStem, item.title.tokens, item.title.stems);
+    const tagMatch = matchTermToTokens(qTerm, qStem, item.tags.tokens, item.tags.stems);
+    const catMatch = matchTermToTokens(
+      qTerm,
+      qStem,
+      item.categoriesData.tokens,
+      item.categoriesData.stems
+    );
+    const descMatch = matchTermToTokens(
+      qTerm,
+      qStem,
+      item.description.tokens,
+      item.description.stems
+    );
+
+    let groupScore = 0;
+    for (let g = 0; g < item.groups.length; g++) {
+      const grp = item.groups[g];
+      const gm = matchTermToTokens(qTerm, qStem, grp.tokens, grp.stems);
+      if (gm > 0) {
+        const grpIsDerivative = isDerivativeClause(grp, qTerm, qStem);
+        const s = (grpIsDerivative ? 14 : 45) * gm;
+        if (s > groupScore) groupScore = s;
+      }
+    }
+
+    let bestIngScore = 0;
+    let hasCoreIngredient = false;
+
+    for (let i = 0; i < item.ingredients.length; i++) {
+      const ing = item.ingredients[i];
+      for (let cIdx = 0; cIdx < ing.clauses.length; cIdx++) {
+        const clause = ing.clauses[cIdx];
+        const cm = matchTermToTokens(qTerm, qStem, clause.tokens, clause.stems);
+        if (cm <= 0) continue;
+
+        // Handle shared head noun across "X vai Y buljons" (e.g., "vistas vai dārzeņu buljons")
+        const sharesNextDerivative =
+          clause.tokens.length === 1 &&
+          cIdx + 1 < ing.clauses.length &&
+          isDerivativeClause(ing.clauses[cIdx + 1], qTerm, qStem);
+
+        const deriv =
+          isDerivativeClause(clause, qTerm, qStem) ||
+          sharesNextDerivative ||
+          isCondimentSauceClause(clause, qStem);
+        const isAltClause = cIdx > 0;
+
+        let s = 0;
+        if (deriv) {
+          s = (isAltClause ? 8 : 11) * cm;
+        } else if (ing.isZero) {
+          s = 26 * cm;
+        } else if (ing.isOptional || isAltClause) {
+          s = 36 * cm;
+        } else {
+          hasCoreIngredient = true;
+          const massBonus = Math.min(18, Math.round(Math.log10(ing.grams + 1) * 6));
+          s = (88 + massBonus) * cm;
+        }
+        if (s > bestIngScore) bestIngScore = s;
+      }
+
+      if (bestIngScore < 20 && ing.parenData.tokens.length > 0) {
+        const pm = matchTermToTokens(qTerm, qStem, ing.parenData.tokens, ing.parenData.stems);
+        if (pm > 0) {
+          const deriv = isDerivativeClause(ing.parenData, qTerm, qStem);
+          const s = (deriv ? 8 : 16) * pm;
+          if (s > bestIngScore) bestIngScore = s;
+        }
+      }
+    }
+
+    let total = 0;
+
+    if (titleMatch > 0) {
+      // Deprioritize accompaniment/sauce FOR X (e.g., "Mērce vistai") below dishes where X is actually cooked
+      const isSauceForTarget =
+        !hasCoreIngredient &&
+        item.isSauceOrMarinade &&
+        !ACCOMPANIMENT_HEAD_STEMS.includes(qStem);
+
+      const baseTitle = isSauceForTarget ? 72 : 125;
+      const focusBonus = isSauceForTarget
+        ? 0
+        : Math.max(0, 18 - item.title.tokens.length * 2);
+      total += (baseTitle + focusBonus) * titleMatch;
+    }
+
+    if (tagMatch > 0) {
+      total += 58 * tagMatch;
+    }
+
+    if (catMatch > 0) {
+      total += 52 * catMatch;
+    }
+
+    total += groupScore;
+    total += bestIngScore;
+
+    if (descMatch > 0) {
+      total += 16 * descMatch;
+    }
+
+    // Synergy bonus when X is featured in Title/Tags AND actually cooked as a Core Ingredient
+    if (hasCoreIngredient && (titleMatch >= 0.7 || tagMatch >= 0.7)) {
+      total += 55;
+    }
+
+    return total;
+  }
+
   // 1. Homepage Catalog Search & Category Filter
   const searchInput = document.getElementById("recipe-search-input");
   const clearBtn = document.getElementById("search-clear-btn");
@@ -24,30 +354,71 @@
     const cards = Array.from(catalogGrid.querySelectorAll(".recipe-card"));
     let activeCategory = "all";
 
-    // Pre-compute normalized search corpus for each card
-    const cardIndex = cards.map((card) => {
-      const rawText = [
-        card.dataset.title || "",
-        card.dataset.description || "",
-        card.dataset.categories || "",
-        card.dataset.tags || "",
-        card.dataset.ingredients || ""
-      ].join(" ");
+    // Pre-compute structured, stemmed search index for each recipe card
+    const cardIndex = cards.map((card, idx) => {
       const categories = (card.dataset.categories || "")
         .split("|")
         .map((c) => c.trim())
         .filter(Boolean);
 
+      const titleData = tokenizeWithStems(card.dataset.title || "");
+      const categoriesData = tokenizeWithStems(categories.join(" "));
+      const tagsRaw = (card.dataset.tags || "").replace(/\|/g, " ");
+      const groupsList = (card.dataset.ingredientGroups || "")
+        .split("|")
+        .map((g) => g.trim())
+        .filter(Boolean)
+        .map(tokenizeWithStems);
+
+      const rawIngredientsAttr = card.dataset.ingredients || "";
+      const ingredientEntries = (
+        rawIngredientsAttr.includes("||") || rawIngredientsAttr.includes("::")
+          ? rawIngredientsAttr.split("||")
+          : [rawIngredientsAttr]
+      )
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map(parseIngredientEntry);
+
+      const isSauceOrMarinade =
+        categories.some((c) => /merces/i.test(normalizeText(c))) ||
+        (titleData.stems.length > 0 &&
+          ACCOMPANIMENT_HEAD_STEMS.includes(titleData.stems[0]));
+
       return {
         element: card,
+        originalIndex: idx,
         categories: categories,
-        normalizedCorpus: normalizeText(rawText)
+        isSauceOrMarinade: isSauceOrMarinade,
+        title: titleData,
+        description: tokenizeWithStems(card.dataset.description || ""),
+        categoriesData: categoriesData,
+        tags: tokenizeWithStems(tagsRaw),
+        groups: groupsList,
+        ingredients: ingredientEntries
       };
     });
 
+    let currentOrderSignature = cardIndex
+      .map((item) => item.originalIndex)
+      .join(",");
+
+    function reorderGridIfNeeded(orderedItems) {
+      const nextSignature = orderedItems
+        .map((item) => item.originalIndex)
+        .join(",");
+      if (nextSignature === currentOrderSignature) return;
+      currentOrderSignature = nextSignature;
+      const frag = document.createDocumentFragment();
+      orderedItems.forEach((item) => {
+        frag.appendChild(item.element);
+      });
+      catalogGrid.appendChild(frag);
+    }
+
     function applyFilters() {
-      const query = normalizeText(searchInput.value.trim());
-      const terms = query.split(/\s+/).filter(Boolean);
+      const normQuery = normalizeText(searchInput.value.trim());
+      const terms = tokenizeNormalized(normQuery);
       if (clearBtn) {
         clearBtn.hidden = terms.length === 0;
         clearBtn.style.display = terms.length === 0 ? "none" : "";
@@ -55,19 +426,90 @@
 
       let visibleCount = 0;
 
-      cardIndex.forEach((item) => {
-        const matchesCategory =
-          activeCategory === "all" || item.categories.includes(activeCategory);
+      if (terms.length === 0) {
+        // Restore default newest-first chronological order when no search query is active
+        reorderGridIfNeeded(cardIndex);
+        cardIndex.forEach((item) => {
+          const isVisible =
+            activeCategory === "all" || item.categories.includes(activeCategory);
+          item.element.hidden = !isVisible;
+          item.element.style.display = isVisible ? "" : "none";
+          if (isVisible) visibleCount++;
+        });
+      } else {
+        const termPairs = terms.map((t) => ({
+          term: t,
+          stem: stemLatvian(t)
+        }));
+        const allTermsSubstantial = terms.every((t) => t.length >= 3);
 
-        const matchesQuery =
-          terms.length === 0 ||
-          terms.every((term) => item.normalizedCorpus.includes(term));
+        let bestScore = 0;
+        const results = cardIndex.map((item) => {
+          const matchesCategory =
+            activeCategory === "all" || item.categories.includes(activeCategory);
+          if (!matchesCategory) {
+            return { item: item, matched: false, score: 0, avgScore: 0 };
+          }
 
-        const isVisible = matchesCategory && matchesQuery;
-        item.element.hidden = !isVisible;
-        item.element.style.display = isVisible ? "" : "none";
-        if (isVisible) visibleCount++;
-      });
+          let totalScore = 0;
+          for (let i = 0; i < termPairs.length; i++) {
+            const tp = termPairs[i];
+            const s = scoreCardForTerm(item, tp.term, tp.stem);
+            if (s <= 0) {
+              return { item: item, matched: false, score: 0, avgScore: 0 };
+            }
+            totalScore += s;
+          }
+
+          if (terms.length > 1) {
+            if (item.title.norm.includes(normQuery)) {
+              totalScore += 45;
+            } else if (item.description.norm.includes(normQuery)) {
+              totalScore += 15;
+            }
+          }
+
+          if (totalScore > bestScore) {
+            bestScore = totalScore;
+          }
+
+          return {
+            item: item,
+            matched: true,
+            score: totalScore,
+            avgScore: totalScore / terms.length
+          };
+        });
+
+        // Filter out peripheral noise (e.g., broth-only "vistas buljons" or passing serving suggestions) when strong matches exist
+        const applyNoiseCutoff = allTermsSubstantial && bestScore >= 100;
+        const visibleResults = [];
+        const hiddenResults = [];
+
+        results.forEach((res) => {
+          const isNoise = applyNoiseCutoff && res.avgScore < 22;
+          const isVisible = res.matched && !isNoise;
+          res.item.element.hidden = !isVisible;
+          res.item.element.style.display = isVisible ? "" : "none";
+          if (isVisible) {
+            visibleCount++;
+            visibleResults.push(res);
+          } else {
+            hiddenResults.push(res);
+          }
+        });
+
+        visibleResults.sort(
+          (a, b) =>
+            b.score - a.score ||
+            a.item.originalIndex - b.item.originalIndex
+        );
+
+        const orderedItems = visibleResults
+          .map((r) => r.item)
+          .concat(hiddenResults.map((r) => r.item));
+        reorderGridIfNeeded(orderedItems);
+      }
 
       if (countLabel) {
         const isSingular = visibleCount % 10 === 1 && visibleCount % 100 !== 11;
@@ -75,6 +517,8 @@
           countLabel.textContent = isSingular
             ? `Rāda ${visibleCount} recepti`
             : `Rāda visas ${visibleCount} receptes`;
+        } else if (terms.length > 0 && visibleCount > 1) {
+          countLabel.textContent = `Atrastas ${visibleCount} receptes · sakārtotas pēc atbilstības`;
         } else {
           countLabel.textContent = isSingular
             ? `Atrasta ${visibleCount} recepte`
