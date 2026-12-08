@@ -5,7 +5,11 @@ layout: null
   {% assign sorted_recipes = site.recipes | sort: "date" | reverse %}
   {% for recipe in sorted_recipes %}
     {% assign all_ingredients = "" | split: "" %}
+    {% assign ingredient_groups = "" | split: "" %}
     {% for group in recipe.ingredients %}
+      {% if group.group and group.group != "" %}
+        {% assign ingredient_groups = ingredient_groups | push: group.group %}
+      {% endif %}
       {% for ing in group.items %}
         {% assign combined = ing.amount | append: " " | append: ing.item %}
         {% assign all_ingredients = all_ingredients | push: combined %}
@@ -14,6 +18,7 @@ layout: null
     {
       "title": {{ recipe.title | jsonify }},
       "url": {{ recipe.url | relative_url | jsonify }},
+      "date": {{ recipe.date | date: "%Y-%m-%d" | jsonify }},
       "image": {{ recipe.image | default: "" | jsonify }},
       "description": {{ recipe.description | default: "" | jsonify }},
       "categories": {{ recipe.categories | default: empty | jsonify }},
@@ -21,6 +26,7 @@ layout: null
       "prep_time": {{ recipe.prep_time | default: 0 | jsonify }},
       "cook_time": {{ recipe.cook_time | default: 0 | jsonify }},
       "servings": {{ recipe.servings | default: 4 | jsonify }},
+      "ingredient_groups": {{ ingredient_groups | jsonify }},
       "ingredients": {{ all_ingredients | jsonify }}
     }{% unless forloop.last %},{% endunless %}
   {% endfor %}

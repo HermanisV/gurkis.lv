@@ -44,21 +44,27 @@ layout: default
 
   <div class="recipe-cards-grid" id="recipe-catalog-grid">
     {% for recipe in sorted_recipes %}
-      {% assign ing_names = "" %}
+      {% assign ing_entries = "" | split: "" %}
+      {% assign ing_groups = "" | split: "" %}
       {% for grp in recipe.ingredients %}
+        {% if grp.group and grp.group != "" %}
+          {% assign ing_groups = ing_groups | push: grp.group %}
+        {% endif %}
         {% for itm in grp.items %}
-          {% assign ing_names = ing_names | append: " " | append: itm.item %}
+          {% assign ing_entry = itm.amount | default: "" | append: "::" | append: itm.item %}
+          {% assign ing_entries = ing_entries | push: ing_entry %}
         {% endfor %}
       {% endfor %}
 
       <article
         class="recipe-card{% if recipe.image and recipe.image != '' %} has-thumbnail{% endif %}"
         data-url="{{ recipe.url | relative_url }}"
-        data-categories="{{ recipe.categories | join: '|' }}"
-        data-tags="{{ recipe.tags | join: ' ' }}"
+        data-categories="{{ recipe.categories | join: '|' | escape }}"
+        data-tags="{{ recipe.tags | join: '|' | escape }}"
         data-title="{{ recipe.title | escape }}"
         data-description="{{ recipe.description | escape }}"
-        data-ingredients="{{ ing_names | strip | escape }}"
+        data-ingredient-groups="{{ ing_groups | join: '|' | escape }}"
+        data-ingredients="{{ ing_entries | join: '||' | escape }}"
       >
         {% if recipe.image and recipe.image != "" %}
           <div class="card-thumb-wrap">
